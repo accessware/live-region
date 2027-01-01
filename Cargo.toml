@@ -1,6 +1,6 @@
 [package]
 name = "live-region"
-version = "0.3.4"
+version = "0.4.0"
 description = "Simple screen reader output in wxDragon applications"
 readme = "README.md"
 repository = "https://github.com/accessware/live-region"
