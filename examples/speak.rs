@@ -1,4 +1,6 @@
-use live_region::{announce, set_live_region};
+//! Announces something when a button is pressed.
+
+use live_region::LiveRegion;
 use wxdragon::prelude::*;
 
 fn main() {
@@ -10,16 +12,13 @@ fn main() {
 
 		let button = Button::builder(&panel).with_label("Speak").build();
 
-		let label = StaticText::builder(&panel).with_label("").build();
-
-		set_live_region(&label);
+		let live_region = LiveRegion::new(&panel);
 
 		sizer.add(&button, 0, SizerFlag::All, 10);
-		sizer.add(&label, 0, SizerFlag::All, 10);
 		panel.set_sizer(sizer, true);
 
 		button.on_click(move |_| {
-			announce(label, "Hello from the live region!");
+			live_region.announce("Hello from the live region!");
 		});
 
 		frame.show(true);

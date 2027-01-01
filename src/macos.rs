@@ -1,76 +1,60 @@
-//! macOS backend: `AXAnnouncementRequested` notifications posted to `VoiceOver`.
+//! macOS backend: announcement requests posted to `VoiceOver`.
 
-use std::ffi::{CString, c_void};
-
-use objc::{class, msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl};
+use dispatch2::DispatchQueue;
+use objc2::{MainThreadMarker, runtime::AnyObject};
+use objc2_app_kit::{
+	NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+	NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel,
+	NSApplication,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use wxdragon::prelude::WxWidget;
 
 use crate::Priority;
 
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-	fn NSAccessibilityPostNotificationWithUserInfo(
-		element: *mut Object,
-		notification: *mut Object,
-		user_info: *mut Object,
-	);
-}
-
-// libdispatch lives in libSystem, which every macOS binary links implicitly.
-// `dispatch_get_main_queue()` is a C macro that expands to `&_dispatch_main_q`, so we
-// declare the queue object itself and take its address, like the `dispatch` crate does.
-#[repr(C)]
-struct DispatchQueue {
-	_private: [u8; 0],
-}
-
-unsafe extern "C" {
-	static _dispatch_main_q: DispatchQueue;
-	fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
-}
-
-struct PendingAnnouncement {
-	message: String,
-	priority: isize,
-}
-
-// A no-op stub kept signature-compatible with the other backends. Marking it `const` only
-// pushes `missing_const_for_fn` up into the public wrapper in `lib.rs`, which cannot be
-// `const` on the platforms whose backends call into FFI.
-#[allow(clippy::missing_const_for_fn)]
-pub fn set_live_region(_window: &impl WxWidget) -> bool {
-	true
-}
-
-// Posting the announcement synchronously would let it race with other VoiceOver
-// speech the current runloop iteration produces (e.g. a caret move right after
-// announcing). Deferring the post to the next main run loop iteration makes it more likely to work.
-/// There's still a race condition in VO somewhere, so it only works correctly about 90% of the time, but I haven't found an approach that's 100% bullet-proof.
-pub fn announce(_window: &impl WxWidget, message: &str, priority: Priority) -> bool {
-	let pending = Box::new(PendingAnnouncement { message: message.to_string(), priority: priority as isize });
-	unsafe {
-		dispatch_async_f(&raw const _dispatch_main_q, Box::into_raw(pending).cast(), post_announcement);
+const fn level(priority: Priority) -> NSAccessibilityPriorityLevel {
+	match priority {
+		Priority::Low => NSAccessibilityPriorityLevel::Low,
+		Priority::Medium => NSAccessibilityPriorityLevel::Medium,
+		Priority::High => NSAccessibilityPriorityLevel::High,
 	}
+}
+
+/// Announcements come from the application rather than a window, so there is nothing to prepare.
+// Being `const` would only push `missing_const_for_fn` up into `lib.rs`, whose functions can't be
+// `const` on the platforms that call into the system.
+#[allow(clippy::missing_const_for_fn)]
+pub fn prepare(_window: &impl WxWidget) -> bool {
 	true
 }
 
-unsafe extern "C" fn post_announcement(context: *mut c_void) {
-	let pending = unsafe { Box::from_raw(context.cast::<PendingAnnouncement>()) };
-	autoreleasepool(|| unsafe {
-		let nsapp: *mut Object = msg_send![class!(NSApplication), sharedApplication];
-		let cls_nsstring = class!(NSString);
-		let notif_cstr = CString::new("AXAnnouncementRequested").unwrap();
-		let notification: *mut Object = msg_send![cls_nsstring, stringWithUTF8String: notif_cstr.as_ptr()];
-		let key_cstr = CString::new("AXAnnouncementKey").unwrap();
-		let key: *mut Object = msg_send![cls_nsstring, stringWithUTF8String: key_cstr.as_ptr()];
-		let msg_cstr = CString::new(&*pending.message).unwrap();
-		let msg_obj: *mut Object = msg_send![cls_nsstring, stringWithUTF8String: msg_cstr.as_ptr()];
-		let priority_key_cstr = CString::new("AXPriorityKey").unwrap();
-		let priority_key: *mut Object = msg_send![cls_nsstring, stringWithUTF8String: priority_key_cstr.as_ptr()];
-		let priority_num: *mut Object = msg_send![class!(NSNumber), numberWithInteger: pending.priority];
-		let dict: *mut Object = msg_send![class!(NSMutableDictionary), dictionary];
-		let _: () = msg_send![dict, setObject: msg_obj forKey: key];
-		let _: () = msg_send![dict, setObject: priority_num forKey: priority_key];
-		NSAccessibilityPostNotificationWithUserInfo(nsapp, notification, dict);
-	});
+/// Posts the announcement on the next iteration of the main run loop. Posted straight away, it
+/// races with what `VoiceOver` says about the rest of this iteration, such as a caret move right
+/// after announcing.
+///
+/// There is still a race somewhere in `VoiceOver`, so this works about 90% of the time. No approach
+/// tried so far is completely reliable.
+pub fn announce(_window: &impl WxWidget, message: &str, priority: Priority) -> bool {
+	let message = message.to_owned();
+	DispatchQueue::main().exec_async(move || post(&message, priority));
+	true
+}
+
+fn post(message: &str, priority: Priority) {
+	// The main queue only ever runs on the main thread.
+	let Some(main_thread) = MainThreadMarker::new() else {
+		return;
+	};
+	let app = NSApplication::sharedApplication(main_thread);
+	let message = NSString::from_str(message);
+	let priority = NSNumber::new_isize(level(priority).0);
+	// SAFETY: AppKit initializes these constants before any code of ours runs, and never changes them.
+	let (notification, message_key, priority_key) = unsafe {
+		(NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey)
+	};
+	let values: [&AnyObject; 2] = [&message, &priority];
+	let info = NSDictionary::from_slices(&[message_key, priority_key], &values);
+	// SAFETY: the application is an accessibility element, and each key has the type of value that
+	// AppKit documents for it: a string for the announcement and a number for the priority.
+	unsafe { NSAccessibilityPostNotificationWithUserInfo(&app, notification, Some(&info)) };
 }

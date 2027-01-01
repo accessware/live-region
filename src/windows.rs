@@ -1,22 +1,25 @@
 //! Windows backend: UI Automation notification events.
 //!
 //! A notification carries its text in the event itself, so nothing has to be written into the
-//! announcer window first, and it carries a processing mode that screen readers act on. NVDA
-//! calls `speech.cancelSpeech()` for `ImportantMostRecent` and `MostRecent` (and, while a say
-//! all is running, speaks at `Spri.NOW` instead of cancelling), which is what makes
-//! [`Priority::High`] genuinely interrupt here. An MSAA live region cannot do that: its
-//! politeness is one setting on the window, not something a single announcement can carry.
+//! window first, and it carries a processing mode that screen readers act on. NVDA calls
+//! `speech.cancelSpeech()` for `ImportantMostRecent` and `MostRecent` (and, while a say all is
+//! running, speaks at `Spri.NOW` instead of cancelling), which is what makes [`Priority::High`]
+//! genuinely interrupt here. An MSAA live region cannot do that: its politeness is one setting on
+//! the window, not something a single announcement can carry.
 //!
 //! Raising the event needs a real server-side provider on the window. The provider handed back
 //! by `UiaHostProviderFromHwnd` is not one: raising on it returns `S_OK` and reaches no UIA
-//! client at all, with no error anywhere. So the announcer window gets subclassed to answer
-//! `WM_GETOBJECT` with a provider of our own, which defers to the host provider for everything
-//! except being a valid event source.
+//! client at all, with no error anywhere. So the window gets subclassed to answer `WM_GETOBJECT`
+//! with a provider of our own, which defers to the host provider for everything except being a
+//! valid event source.
+//!
+//! None of this needs the window to be visible. Notifications arrive just the same from a hidden
+//! window, which `tests/uia.rs` checks.
 
 // The code `#[implement]` expands to trips these; they are not about anything written here.
 #![allow(clippy::ref_as_ptr, clippy::inline_always)]
 
-use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+use std::ffi::c_void;
 
 use windows::{
 	Win32::{
@@ -30,35 +33,32 @@ use windows::{
 				ProviderOptions_UseComThreading, UIA_PATTERN_ID, UIA_PROPERTY_ID, UiaClientsAreListening,
 				UiaHostProviderFromHwnd, UiaRaiseNotificationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 			},
-			Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-			WindowsAndMessaging::{WM_GETOBJECT, WM_NCDESTROY},
+			Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+			WindowsAndMessaging::{
+				HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WM_GETOBJECT, WM_NCDESTROY,
+			},
 		},
 	},
-	core::{BSTR, IUnknown, Result, implement},
+	core::{BSTR, IUnknown, Interface, Result, implement},
 };
 use wxdragon::prelude::WxWidget;
 
 use crate::Priority;
 
-/// Only has to be unique among subclasses this crate installs on a given window.
-const SUBCLASS_ID: usize = 0x6c76_7267;
-
-thread_local! {
-	/// One provider per announcer window. The subclass proc has to hand the same provider back
-	/// on every `WM_GETOBJECT`, and UIA holds references to it across events, so these live for
-	/// as long as the thread does.
-	static PROVIDERS: RefCell<HashMap<isize, IRawElementProviderSimple>> = RefCell::new(HashMap::new());
-}
+/// Windows tells subclasses apart by procedure and ID together, so this only has to differ from
+/// other uses of [`subclass_proc`], and there are none.
+const SUBCLASS_ID: usize = 0;
 
 /// The minimum a server-side provider can be. It identifies itself, supports no patterns, and
-/// defers every property to the HWND host provider, so the announcer window keeps whatever
-/// identity wxWidgets already gave it and only gains the ability to raise events.
+/// defers every property to the HWND host provider, so the window keeps whatever identity
+/// wxWidgets already gave it and only gains the ability to raise events.
 #[implement(IRawElementProviderSimple)]
-struct Announcer {
+struct Provider {
+	/// An `HWND`, as a number because COM objects have to be `Send` and a pointer isn't.
 	hwnd: isize,
 }
 
-impl IRawElementProviderSimple_Impl for Announcer_Impl {
+impl IRawElementProviderSimple_Impl for Provider_Impl {
 	fn ProviderOptions(&self) -> Result<ProviderOptions> {
 		Ok(ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0))
 	}
@@ -66,7 +66,7 @@ impl IRawElementProviderSimple_Impl for Announcer_Impl {
 	fn GetPatternProvider(&self, _pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
 		// The convention is S_OK with a null out pointer, but `IUnknown` is a non-null pointer
 		// so the generated shim cannot express that. Reporting the pattern as unimplemented is
-		// the honest alternative, and an announcer supports no patterns anyway.
+		// the honest alternative, and a live region supports no patterns anyway.
 		Err(E_NOTIMPL.into())
 	}
 
@@ -76,12 +76,11 @@ impl IRawElementProviderSimple_Impl for Announcer_Impl {
 	}
 
 	fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
-		unsafe { UiaHostProviderFromHwnd(hwnd_from_key(self.hwnd)) }
+		// SAFETY: this takes any window handle, and fails for one that has been destroyed.
+		unsafe { UiaHostProviderFromHwnd(HWND(self.hwnd as *mut c_void)) }
 	}
 }
 
-/// How a screen reader should fit an announcement around whatever it is already saying.
-///
 /// The three levels map to genuinely different behaviour rather than collapsing into two, which
 /// is why [`Priority::Medium`] uses `CurrentThenMostRecent` rather than `All`.
 const fn processing(priority: Priority) -> NotificationProcessing {
@@ -95,89 +94,113 @@ const fn processing(priority: Priority) -> NotificationProcessing {
 	}
 }
 
-const fn hwnd_from_key(key: isize) -> HWND {
-	HWND(key as *mut c_void)
-}
-
+/// Serves the provider, which `ref_data` owns a reference to until the window is destroyed.
 unsafe extern "system" fn subclass_proc(
 	hwnd: HWND,
 	msg: u32,
 	wparam: WPARAM,
 	lparam: LPARAM,
 	_subclass_id: usize,
-	_ref_data: usize,
+	ref_data: usize,
 ) -> LRESULT {
-	unsafe {
-		if msg == WM_GETOBJECT
-			&& lparam.0 == UiaRootObjectId as isize
-			&& let Some(provider) = PROVIDERS.with(|cell| cell.borrow().get(&(hwnd.0 as isize)).cloned())
-		{
-			return UiaReturnRawElementProvider(hwnd, wparam, lparam, &provider);
+	let data = ref_data as *mut c_void;
+	match msg {
+		// Only the low 32 bits of `lparam` are the object ID. A 32-bit client may not sign-extend it.
+		#[allow(clippy::cast_possible_truncation)]
+		WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
+			// SAFETY: `data` is the provider `install` put there, which is only let go of below, as
+			// the last message this subclass gets.
+			// It is cloned in case the window is destroyed while UI Automation is using it.
+			if let Some(provider) = unsafe { IRawElementProviderSimple::from_raw_borrowed(&data) }.cloned() {
+				// SAFETY: these are the arguments of the message being handled.
+				return unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &provider) };
+			}
 		}
-		// Last message the window will see, so let go of the provider and the subclass rather
-		// than keeping a dead window's entry alive for the life of the thread.
-		if msg == WM_NCDESTROY {
-			PROVIDERS.with(|cell| cell.borrow_mut().remove(&(hwnd.0 as isize)));
-			let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
+		WM_NCDESTROY => {
+			// SAFETY: the window is still valid during this message, and no provider with both
+			// parameters zero is how UI Automation is told to forget what it knows about a window.
+			// Removing the subclass means `data` is never read again, so its reference can go.
+			unsafe {
+				UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
+				let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
+				drop(IRawElementProviderSimple::from_raw(data));
+			}
 		}
-		DefSubclassProc(hwnd, msg, wparam, lparam)
+		_ => {}
+	}
+	// SAFETY: this passes on the message being handled, from inside the subclass procedure.
+	unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// The provider already installed on `hwnd`, if there is one.
+fn installed(hwnd: HWND) -> Option<IRawElementProviderSimple> {
+	let mut ref_data = 0;
+	// SAFETY: `ref_data` is valid for the write, and this fails for a window without the subclass.
+	let found = unsafe { GetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, Some(&raw mut ref_data)) };
+	if !found.as_bool() {
+		return None;
+	}
+	let data = ref_data as *mut c_void;
+	// SAFETY: a window that has the subclass has a provider in its `ref_data`.
+	unsafe { IRawElementProviderSimple::from_raw_borrowed(&data) }.cloned()
+}
+
+/// Gives `hwnd` a provider, and the subclass that serves it.
+fn install(hwnd: HWND) -> Option<IRawElementProviderSimple> {
+	let provider: IRawElementProviderSimple = Provider { hwnd: hwnd.0 as isize }.into();
+	let data = provider.clone().into_raw();
+	// SAFETY: the procedure has the right signature and lives as long as the program. wxDragon only
+	// gives out a handle on the thread that owns the window, which is where this has to happen.
+	if unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, data as usize) }.as_bool() {
+		Some(provider)
+	} else {
+		// SAFETY: this is the reference made above, which nothing took over.
+		drop(unsafe { IRawElementProviderSimple::from_raw(data) });
+		None
 	}
 }
 
-/// Installs the provider and the subclass that serves it, once per window. Returns whether the
-/// window can raise notifications afterwards.
-fn ensure_provider(hwnd: HWND) -> bool {
-	let key = hwnd.0 as isize;
-	PROVIDERS.with(|cell| {
-		let mut providers = cell.borrow_mut();
-		if providers.contains_key(&key) {
-			return true;
-		}
-		let provider: IRawElementProviderSimple = Announcer { hwnd: key }.into();
-		// The provider has to be reachable from the subclass proc before the subclass is
-		// installed, because installing it can itself draw a WM_GETOBJECT.
-		providers.insert(key, provider);
-		// SAFETY: wx creates and owns its widgets on the thread this runs on, which is the
-		// thread the window's messages are dispatched on.
-		if unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) }.as_bool() {
-			true
-		} else {
-			providers.remove(&key);
-			false
-		}
-	})
+/// The native handle, or nothing if the window is gone or belongs to another thread.
+fn hwnd(window: &impl WxWidget) -> Option<HWND> {
+	let hwnd = HWND(window.get_handle());
+	(!hwnd.is_invalid()).then_some(hwnd)
 }
 
-fn hwnd_from_widget(widget: &impl WxWidget) -> Option<HWND> {
-	let handle = widget.get_handle();
-	if handle.is_null() { None } else { Some(HWND(handle)) }
+fn provider(window: &impl WxWidget) -> Option<IRawElementProviderSimple> {
+	let hwnd = hwnd(window)?;
+	installed(hwnd).or_else(|| install(hwnd))
 }
 
-/// Prepares `window` to be used as an announcer. Announcing does this on demand too, so calling
-/// this up front is only worth it to find out early whether announcements can work at all.
-pub fn set_live_region(window: &impl WxWidget) -> bool {
-	hwnd_from_widget(window).is_some_and(ensure_provider)
+/// Puts `window` ahead of its siblings. A control with no name of its own gets the text of the
+/// static control before it, even one that is hidden and empty, which would otherwise leave
+/// whatever is created after the live region without a name.
+pub fn move_before_siblings(window: &impl WxWidget) {
+	if let Some(hwnd) = hwnd(window) {
+		// SAFETY: the handle is valid, and this only changes the order of the window's siblings. If it
+		// fails the window stays where it was, which doesn't affect announcing.
+		let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+	}
+}
+
+/// Announcing does this on demand too, but a screen reader that looked at the window before then
+/// may remember it as unable to announce.
+pub fn prepare(window: &impl WxWidget) -> bool {
+	provider(window).is_some()
 }
 
 pub fn announce(window: &impl WxWidget, message: &str, priority: Priority) -> bool {
-	let Some(hwnd) = hwnd_from_widget(window) else {
+	let Some(provider) = provider(window) else {
 		return false;
 	};
-	if !ensure_provider(hwnd) {
-		return false;
-	}
 	// Nothing is listening, so the raise would succeed and reach nobody. Report that honestly
 	// rather than claiming the message was delivered.
+	// SAFETY: this takes no arguments and can be called at any time.
 	if !unsafe { UiaClientsAreListening() }.as_bool() {
 		return false;
 	}
-	let Some(provider) = PROVIDERS.with(|cell| cell.borrow().get(&(hwnd.0 as isize)).cloned()) else {
-		return false;
-	};
-	// `sanitize_message` has already stripped control characters, so this cannot contain a NUL.
-	let display = BSTR::from(message);
-	let activity = BSTR::new();
+	let (message, activity) = (BSTR::from(message), BSTR::new());
+	// SAFETY: the provider is a server-side one, and the strings outlive the call.
 	unsafe {
-		UiaRaiseNotificationEvent(&provider, NotificationKind_Other, processing(priority), &display, &activity).is_ok()
+		UiaRaiseNotificationEvent(&provider, NotificationKind_Other, processing(priority), &message, &activity).is_ok()
 	}
 }

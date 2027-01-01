@@ -2,21 +2,24 @@
 //! on Windows screen readers reading UIA notifications.
 //!
 //! Type one directive per line in the text box, then press Speak:
+//!
+//! ```text
 //!   h:<text>   announce <text> at Priority::High
 //!   m:<text>   announce <text> at Priority::Medium
 //!   l:<text>   announce <text> at Priority::Low
-//!   w:<secs>   wait <secs> seconds before processing the next line (e.g. `w:0.1`)
+//!   w:<secs>   wait <secs> seconds before processing the next line (e.g. w:0.1)
+//! ```
 //!
 //! Each post is logged to stderr with a monotonic timestamp, the posted priority, and the
 //! message, so you can correlate what you hear with exactly what was posted and when. Lines that
 //! don't parse (including a malformed `w:`) are logged as skipped — if a wait silently drops, the
 //! two neighboring announcements post back-to-back with no gap, which would otherwise look like a
-//! VoiceOver quirk. The wait is scheduled on a one-shot timer rather than a blocking sleep so the
-//! wx run loop keeps spinning and VoiceOver actually speaks between steps.
+//! `VoiceOver` quirk. The wait is scheduled on a one-shot timer rather than a blocking sleep so the
+//! wx run loop keeps spinning and `VoiceOver` actually speaks between steps.
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use live_region::{Priority, announce_with_priority, set_live_region};
+use live_region::{LiveRegion, Priority};
 use wxdragon::{prelude::*, timer::Timer};
 
 #[derive(Clone)]
@@ -50,6 +53,7 @@ fn parse(text: &str) -> Vec<Step> {
 			"m" => steps.push(Step::Speak(Priority::Medium, rest.to_string())),
 			"l" => steps.push(Step::Speak(Priority::Low, rest.to_string())),
 			"w" => match rest.parse::<f64>() {
+				#[allow(clippy::cast_possible_truncation, reason = "a wait is a few seconds at most")]
 				Ok(secs) => steps.push(Step::Wait((secs * 1000.0) as i32)),
 				Err(_) => eprintln!("line {}: skipped (bad wait): {raw:?}", lineno + 1),
 			},
@@ -60,7 +64,7 @@ fn parse(text: &str) -> Vec<Step> {
 }
 
 /// Speak steps back-to-back until a `Wait` is hit, then arm the one-shot timer to resume later.
-fn run_steps(playback: &Rc<RefCell<Playback>>, timer: &Rc<Timer<Frame>>, label: StaticText, start: Instant) {
+fn run_steps(playback: &Rc<RefCell<Playback>>, timer: &Rc<Timer<Frame>>, live_region: LiveRegion, start: Instant) {
 	loop {
 		let (step, n) = {
 			let mut pb = playback.borrow_mut();
@@ -78,7 +82,9 @@ fn run_steps(playback: &Rc<RefCell<Playback>>, timer: &Rc<Timer<Frame>>, label: 
 		match step {
 			Step::Speak(priority, message) => {
 				eprintln!("[+{t:7.3}s] post #{n} {priority:?} {message:?}");
-				announce_with_priority(label, &message, priority);
+				if !live_region.announce_with_priority(&message, priority) {
+					eprintln!("           not delivered: nothing is listening");
+				}
 			}
 			Step::Wait(ms) => {
 				eprintln!("[+{t:7.3}s] wait {ms}ms");
@@ -110,35 +116,31 @@ fn main() {
 			.build();
 
 		let button = Button::builder(&panel).with_label("Speak").build();
-		let label = StaticText::builder(&panel).with_label("").build();
-		set_live_region(&label);
+		let live_region = LiveRegion::new(&panel);
 
 		let timer = Rc::new(Timer::new(&frame));
 		let playback = Rc::new(RefCell::new(Playback { steps: Vec::new(), index: 0, posted: 0 }));
 
 		let timer_for_tick = timer.clone();
 		let playback_for_tick = playback.clone();
-		timer.on_tick(move |_| run_steps(&playback_for_tick, &timer_for_tick, label, start));
+		timer.on_tick(move |_| run_steps(&playback_for_tick, &timer_for_tick, live_region, start));
 
-		let timer_for_click = timer.clone();
-		let playback_for_click = playback.clone();
 		button.on_click(move |_| {
 			// Cancel any sequence still in flight so a stale timer tick can't interleave with the
 			// fresh run and post out of order.
-			timer_for_click.stop();
+			timer.stop();
 			eprintln!("--- Speak ---");
 			{
-				let mut pb = playback_for_click.borrow_mut();
+				let mut pb = playback.borrow_mut();
 				pb.steps = parse(&input.get_value());
 				pb.index = 0;
 				pb.posted = 0;
 			}
-			run_steps(&playback_for_click, &timer_for_click, label, start);
+			run_steps(&playback, &timer, live_region, start);
 		});
 
 		sizer.add(&input, 1, SizerFlag::Expand | SizerFlag::All, 10);
 		sizer.add(&button, 0, SizerFlag::All, 10);
-		sizer.add(&label, 0, SizerFlag::All, 10);
 		panel.set_sizer(sizer, true);
 
 		frame.show(true);
