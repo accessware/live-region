@@ -42,9 +42,8 @@ jobs:
           # Keep the wxWidgets build even when a later step fails.
           cache-on-failure: true
 
-      # The crate is `#![deny(warnings)]`, so clippy needs no extra -D flag.
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Build
         run: cargo build --all-targets
@@ -54,6 +53,8 @@ jobs:
 
       - name: Docs
         if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps
 
   fmt:
@@ -70,4 +71,4 @@ jobs:
       # `cargo fmt` only visits the platform module the host cfg selects, so check
       # every source file directly to cover windows.rs / macos.rs / linux.rs at once.
       - name: Check formatting
-        run: rustfmt --check --edition 2024 $(find src examples -name '*.rs') build.rs
+        run: rustfmt --check --edition 2024 $(find src examples tests -name '*.rs') build.rs

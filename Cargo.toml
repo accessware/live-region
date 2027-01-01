@@ -4,14 +4,28 @@ version = "0.3.4"
 description = "Simple screen reader output in wxDragon applications"
 readme = "README.md"
 repository = "https://github.com/accessware/live-region"
-keywords = ["gui", "ui", "utility", "windows"]
+keywords = ["accessibility", "announce", "gui", "screen-reader", "wxdragon"]
 categories = ["accessibility", "gui"]
 license = "MIT"
 edition = "2024"
+rust-version = "1.89"
 
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = ['cfg(feature, values("cargo-clippy"))']
+[[test]]
+name = "uia"
+harness = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+absolute_paths = "warn"
+undocumented_unsafe_blocks = "warn"
+# wxdragon's own dependencies pull in two major versions of syn, which only their releases can fix.
+multiple_crate_versions = "allow"
 
 [dependencies]
 # default-features = false so this does not decide for the application
@@ -22,7 +36,10 @@ wxdragon = { version = "0.9.25", default-features = false }
 pkg-config = "0.3.34"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc = "0.2.7"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAccessibilityConstants", "NSApplication", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDictionary", "NSObject", "NSString", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.101.0"
